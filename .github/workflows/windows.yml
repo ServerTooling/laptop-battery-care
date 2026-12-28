@@ -1,0 +1,38 @@
+name: Windows app
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+      - name: Test the calculations
+        run: dotnet run --project windows/tests
+      - name: Build
+        run: dotnet build windows/BatteryCare.csproj -c Release
+      # The build computer has no battery, so this only shows that the app opens and keeps running.
+      - name: Open the app
+        shell: pwsh
+        run: |
+          $app = Start-Process windows/bin/Release/net48/BatteryCare.exe -PassThru
+          Start-Sleep 15
+          $app.Refresh()
+          $log = Get-Content "$env:LOCALAPPDATA/BatteryCare/events.log" -ErrorAction SilentlyContinue
+          $log
+          if ($app.HasExited) { throw "The app closed by itself with code $($app.ExitCode)" }
+          Stop-Process -Id $app.Id
+          if ($log -match 'CRASH|ERROR System') { throw 'The app reported an error' }
+      - uses: actions/upload-artifact@v7
+        with:
+          name: BatteryCare-windows
+          path: windows/bin/Release/net48/BatteryCare.exe
+          if-no-files-found: error

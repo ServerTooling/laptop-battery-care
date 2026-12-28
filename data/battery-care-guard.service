@@ -1,0 +1,11 @@
+[Unit]
+Description=Restart UPower when its battery level is wrong
+After=upower.service
+
+[Service]
+ExecStart=/usr/local/lib/battery-care/battery-care-guard
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

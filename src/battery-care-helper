@@ -1,0 +1,161 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# The only part of Battery Care that runs as root (through pkexec or systemd).
+#   read-limit            print the charge limit
+#   set-limit 50-100      change the charge limit and remember it for the next boot
+#   restore-limit         apply the remembered limit (used at boot)
+#   set-shutdown 5-40     set the level at which UPower turns the computer off
+PATH=/usr/sbin:/usr/bin:/sbin:/bin; export PATH
+die() { echo "ERROR: $*" >&2; exit 1; }
+
+# The test suite points this at a fake system. It is ignored for root.
+ROOT=
+if [ "$(id -u)" != 0 ]; then
+    [ -n "$BATTERY_CARE_TEST_ROOT" ] || die "needs administrator rights"
+    ROOT=$BATTERY_CARE_TEST_ROOT; PATH=$ROOT/bin:$PATH
+fi
+SUPPLY=$ROOT/sys/class/power_supply
+SMC=$ROOT/sys/devices/platform/applesmc.768
+SAVED=$ROOT/etc/battery-care.conf
+UPOWER=$ROOT/etc/UPower/UPower.conf
+MOD=$(dirname "$(readlink -f "$0")")/applesmc.ko
+
+exec 9>"$ROOT/run/battery-care.lock" || die "cannot create the lock file"
+flock -n 9 || die "another change is already running"
+
+find_battery() {
+    for d in "$SUPPLY"/*; do
+        [ "$(cat "$d/type" 2>/dev/null)" = Battery ] || continue
+        [ "$(cat "$d/scope" 2>/dev/null)" = Device ] && continue   # mice, headsets
+        [ "$(cat "$d/present" 2>/dev/null)" = 0 ] && continue
+        echo "$d"; return 0
+    done
+    return 1
+}
+
+plugged_in() {
+    for d in "$SUPPLY"/*; do
+        case $(cat "$d/type" 2>/dev/null) in Mains|USB*) ;; *) continue;; esac
+        [ "$(cat "$d/scope" 2>/dev/null)" = Device ] && continue
+        [ "$(cat "$d/online" 2>/dev/null)" = 1 ] && return 0
+    done
+    return 1
+}
+
+number() { # value low high name
+    case $1 in ''|0*|*[!0-9]*|????*) die "$4 must be a number from $2 to $3";; esac
+    [ "$1" -ge "$2" ] && [ "$1" -le "$3" ] || die "$4 must be from $2 to $3"
+}
+
+# ---- limit built into Linux
+kernel_set() {
+    end=$BAT/charge_control_end_threshold; start=$BAT/charge_control_start_threshold
+    before=$(cat "$end") || die "cannot read the current limit"
+    old_start=$(cat "$start" 2>/dev/null)
+    # Many laptops insist that charging starts below the level where it stops.
+    if [ -n "$old_start" ] && [ "$old_start" -ge "$1" ] 2>/dev/null; then
+        echo $(($1 - 5)) > "$start" || die "the laptop rejected the start level"
+    fi
+    if ! echo "$1" > "$end"; then
+        [ -n "$old_start" ] && echo "$old_start" > "$start"
+        die "this laptop does not accept a limit of $1%. Some models only allow certain values, such as 60, 80 or 100"
+    fi
+    got=$(cat "$end")
+    if [ "$got" != "$1" ]; then
+        echo "$before" > "$end"; [ -n "$old_start" ] && echo "$old_start" > "$start"
+        die "asked for $1% but the laptop chose $got%, so the old limit was put back"
+    fi
+}
+
+# ---- Intel MacBooks: limit stored in the SMC
+smc_read() {
+    n=$(cat "$SMC/key_count") || die "the applesmc driver is not loaded"
+    i=0
+    while [ "$i" -lt "$n" ]; do
+        echo "$i" > "$SMC/key_at_index"
+        if [ "$(cat "$SMC/key_at_index_name")" = BCLM ]; then
+            got=$(od -An -tu1 "$SMC/key_at_index_data" | tr -d ' '); return 0
+        fi
+        i=$((i+1))
+    done
+    die "this Mac has no charge limit setting"
+}
+
+smc_set() {
+    [ -r "$MOD" ] || die "the Mac driver is not installed. See the README"
+    built=$(modinfo -F vermagic "$MOD" | cut -d' ' -f1)
+    [ "$built" = "$(uname -r)" ] || die "the Mac driver was built for kernel $built, but this is $(uname -r). Run the installer again"
+    sync
+    trap '' INT TERM HUP
+    trap 'rmmod applesmc 2>/dev/null; modprobe applesmc || echo "ERROR: the normal driver did not reload, please restart" >&2' EXIT
+    if [ -d "$ROOT/sys/module/applesmc" ]; then rmmod applesmc || die "could not unload the normal driver"; fi
+    insmod "$MOD" || die "could not load the limit driver"
+    [ -e "$SMC/charge_limit" ] || die "this Mac has no charge limit setting"
+    echo "$1" > "$SMC/charge_limit" || die "the Mac rejected the change"
+    got=$(cat "$SMC/charge_limit")
+    [ "$got" = "$1" ] || die "asked for $1% but the Mac reports $got%"
+}
+
+backend() {
+    BAT=$(find_battery) || die "no battery found"
+    if [ -e "$BAT/charge_control_end_threshold" ]; then echo kernel
+    elif [ -e "$SMC/key_count" ]; then echo smc
+    else die "this laptop has no charge limit that Linux can control"; fi
+}
+
+set_shutdown() {
+    command -v systemctl >/dev/null || die "this needs a system that uses systemd"
+    [ -f "$UPOWER" ] || die "UPower is not installed"
+    if ! plugged_in; then
+        # A level at or near the current charge would turn the computer off at once.
+        BAT=$(find_battery) || die "no battery found"
+        now=$(cat "$BAT/capacity" 2>/dev/null) || die "cannot read the battery level"
+        [ "$now" -gt $(($1 + 5)) ] || die "battery is at $now%, so this could shut down right away. Plug in first"
+    fi
+    settings="UsePercentageForPolicy=true PercentageLow=$(($1 + 10)) PercentageCritical=$(($1 + 5)) PercentageAction=$1 CriticalPowerAction=PowerOff"
+    if [ -d "$UPOWER.d" ]; then
+        target=$UPOWER.d/90-battery-care.conf; NEW=$target.new     # newer UPower: leave the main file alone
+        trap 'rm -f "$NEW"' EXIT
+        { echo "# Written by Battery Care"; echo "[UPower]"; for s in $settings; do echo "$s"; done; } > "$NEW" || die "could not write the settings"
+        chmod 644 "$NEW"
+    else
+        target=$UPOWER; NEW=$UPOWER.new
+        trap 'rm -f "$NEW"' EXIT
+        cp -a "$UPOWER" "$NEW" || die "could not copy the settings"
+        for s in $settings; do
+            sed -i -E "s/^#?[[:space:]]*${s%%=*}=.*/$s/" "$NEW"
+            [ "$(grep -cx "$s" "$NEW")" = 1 ] || die "unexpected layout in $UPOWER, nothing changed"
+        done
+    fi
+    OLD=$target.battery-care-backup; rm -f "$OLD"
+    if [ -f "$target" ]; then cp -a "$target" "$OLD" || die "could not make a backup, nothing changed"; fi
+    mv "$NEW" "$target" || die "could not save the settings"
+    if ! systemctl restart upower; then
+        if [ -f "$OLD" ]; then cp -a "$OLD" "$target"; else rm -f "$target"; fi
+        systemctl restart upower
+        die "UPower did not restart, so the old settings were put back"
+    fi
+    echo "SHUTDOWN=$1"
+}
+
+case $1 in
+    read-limit)
+        kind=$(backend) || exit 1; BAT=$(find_battery)
+        if [ "$kind" = kernel ]; then got=$(cat "$BAT/charge_control_end_threshold") || die "cannot read the limit"; else smc_read; fi
+        echo "LIMIT=$got" ;;
+    set-limit)
+        number "$2" 50 100 "limit"
+        kind=$(backend) || exit 1; BAT=$(find_battery)
+        "${kind}_set" "$2"
+        echo "LIMIT=$got"
+        # The Mac's SMC remembers the limit itself. Most other laptops forget it at power-off.
+        if [ "$kind" = kernel ]; then echo "LIMIT=$2" > "$SAVED" || echo "ERROR: the limit is set, but could not be saved for the next restart" >&2; fi ;;
+    restore-limit)
+        [ -f "$SAVED" ] || exit 0
+        want=$(sed -n 's/^LIMIT=//p' "$SAVED"); number "$want" 50 100 "saved limit"
+        kind=$(backend) || exit 1; BAT=$(find_battery)
+        [ "$kind" = kernel ] || exit 0
+        kernel_set "$want"; echo "LIMIT=$got" ;;
+    set-shutdown) number "$2" 5 40 "shutdown level"; set_shutdown "$2" ;;
+    *) die "usage: battery-care-helper read-limit | set-limit N | restore-limit | set-shutdown N" ;;
+esac
