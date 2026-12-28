@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Battery Care
+Comment=Battery health, history and charge limit
+Exec=/usr/bin/python3 /usr/local/lib/battery-care/battery_care.py
+Icon=battery
+Terminal=false
+Categories=System;
+Keywords=battery;charge;limit;health;

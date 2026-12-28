@@ -1,0 +1,10 @@
+[Unit]
+Description=Apply the saved battery charge limit
+ConditionPathExists=/etc/battery-care.conf
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/battery-care/battery-care-helper restore-limit
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,115 @@
+--- a/drivers/hwmon/applesmc.c
++++ b/drivers/hwmon/applesmc.c
+@@ -34,6 +34,11 @@
+ #include <linux/err.h>
+ #include <linux/bits.h>
+ 
++/* Older kernels do not have these allocation helpers */
++#ifndef kzalloc_objs
++#define kzalloc_objs(obj, count) kcalloc(count, sizeof(obj), GFP_KERNEL)
++#endif
++
+ /* data port used by Apple SMC */
+ #define APPLESMC_DATA_PORT	0x300
+ /* command/status port used by Apple SMC */
+@@ -75,6 +80,8 @@
+ 
+ #define TEMP_SENSOR_TYPE	"sp78"
+ 
++#define CHARGE_LIMIT_KEY	"BCLM" /* r-w ui8, percent */
++
+ /* List of keys used to read/write fan speeds */
+ static const char *const fan_speed_fmt[] = {
+ 	"F%dAc",		/* actual speed */
+@@ -1072,6 +1079,40 @@
+ 	.brightness_set		= applesmc_brightness_set,
+ };
+ 
++static ssize_t applesmc_charge_limit_show(struct device *dev,
++				struct device_attribute *attr, char *sysfsbuf)
++{
++	u8 val;
++	int ret;
++
++	ret = applesmc_read_key(CHARGE_LIMIT_KEY, &val, 1);
++	if (ret)
++		return ret;
++
++	return sysfs_emit(sysfsbuf, "%d\n", val);
++}
++
++static ssize_t applesmc_charge_limit_store(struct device *dev,
++	struct device_attribute *attr, const char *sysfsbuf, size_t count)
++{
++	u8 val;
++	int ret;
++
++	if (kstrtou8(sysfsbuf, 10, &val) || val < 50 || val > 100)
++		return -EINVAL;
++
++	ret = applesmc_write_key(CHARGE_LIMIT_KEY, &val, 1);
++	if (ret)
++		return ret;
++
++	return count;
++}
++
++static struct applesmc_node_group charge_group[] = {
++	{ "charge_limit", applesmc_charge_limit_show, applesmc_charge_limit_store },
++	{ }
++};
++
+ static struct applesmc_node_group info_group[] = {
+ 	{ "name", applesmc_name_show },
+ 	{ "key_count", applesmc_key_count_show },
+@@ -1306,6 +1347,8 @@
+ 	{ .ident = NULL }
+ };
+ 
++static bool has_charge_limit;
++
+ static int __init applesmc_init(void)
+ {
+ 	int ret;
+@@ -1342,9 +1385,21 @@
+ 	if (ret)
+ 		goto out_smcreg;
+ 
+-	ret = applesmc_create_nodes(fan_group, smcreg.fan_count);
++	ret = applesmc_has_key(CHARGE_LIMIT_KEY, &has_charge_limit);
+ 	if (ret)
+ 		goto out_info;
++	if (has_charge_limit) {
++		ret = applesmc_create_nodes(charge_group, 1);
++		if (ret)
++			goto out_info;
++	} else {
++		pr_info("SMC has no %s key, charge limit unavailable\n",
++			CHARGE_LIMIT_KEY);
++	}
++
++	ret = applesmc_create_nodes(fan_group, smcreg.fan_count);
++	if (ret)
++		goto out_charge;
+ 
+ 	ret = applesmc_create_nodes(temp_group, smcreg.index_count);
+ 	if (ret)
+@@ -1380,6 +1435,9 @@
+ 	applesmc_destroy_nodes(temp_group);
+ out_fans:
+ 	applesmc_destroy_nodes(fan_group);
++out_charge:
++	if (has_charge_limit)
++		applesmc_destroy_nodes(charge_group);
+ out_info:
+ 	applesmc_destroy_nodes(info_group);
+ out_smcreg:
+@@ -1403,6 +1461,8 @@
+ 	applesmc_release_accelerometer();
+ 	applesmc_destroy_nodes(temp_group);
+ 	applesmc_destroy_nodes(fan_group);
++	if (has_charge_limit)
++		applesmc_destroy_nodes(charge_group);
+ 	applesmc_destroy_nodes(info_group);
+ 	applesmc_destroy_smcreg();
+ 	platform_device_unregister(pdev);

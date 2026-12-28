@@ -1,0 +1,57 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Keeps UPower honest. One bad battery reading can make UPower believe the battery
+# is far larger than it is. It then reports a very low charge until it is restarted,
+# and may shut the computer down. This compares UPower with the kernel's own numbers
+# and restarts UPower when they disagree twice in a row.
+PATH=/usr/sbin:/usr/bin:/sbin:/bin; export PATH
+ROOT=; EVERY=5; PAUSE=300
+if [ "$(id -u)" != 0 ]; then   # test suite only, ignored for root
+    [ -n "$BATTERY_CARE_TEST_ROOT" ] || { echo "needs administrator rights" >&2; exit 1; }
+    ROOT=$BATTERY_CARE_TEST_ROOT; PATH=$ROOT/bin:$PATH; EVERY=0.1
+fi
+get() { v=; read -r v 2>/dev/null < "$1" || :; }   # a missing final newline is fine
+number() { case $1 in ''|*[!0-9]*) return 1;; esac; }
+
+kernel_percent() { # sets K, fails when there is no trustworthy reading
+    for d in "$ROOT"/sys/class/power_supply/*; do
+        [ -r "$d/type" ] && get "$d/type" && [ "$v" = Battery ] || continue
+        if [ -r "$d/scope" ]; then get "$d/scope"; [ "$v" = Device ] && continue; fi
+        for kind in charge energy; do
+            [ -r "$d/${kind}_now" ] && [ -r "$d/${kind}_full" ] || continue
+            get "$d/${kind}_full"; full=$v; get "$d/${kind}_now"; now=$v
+            number "$full" && number "$now" && [ "$full" -gt 0 ] || return 1
+            K=$((now * 100 / full)); [ "$K" -le 120 ] || return 1   # this reading is itself bad
+            [ "$K" -le 100 ] || K=100
+            NAME=${d##*/}; return 0
+        done
+    done
+    return 1
+}
+
+upower_percent() { # sets U
+    out=$(busctl get-property org.freedesktop.UPower "/org/freedesktop/UPower/devices/battery_$(echo "$NAME" | tr -c 'A-Za-z0-9\n' _)" \
+        org.freedesktop.UPower.Device Percentage 2>/dev/null) || return 1
+    U=${out#d }; U=${U%%.*}; number "$U"
+}
+
+bad=0
+while :; do
+    if kernel_percent && upower_percent; then
+        diff=$((K - U)); [ "$diff" -ge 0 ] || diff=$((-diff))
+        if [ "$diff" -gt 5 ]; then bad=$((bad + 1)); else bad=0; fi
+        if [ "$bad" -ge 2 ]; then
+            echo "UPower says $U% but the battery is at $K%. Restarting UPower."
+            systemctl restart upower || echo "UPower did not restart" >&2
+            bad=0; sleep "$EVERY"
+            # If a restart does not help, do not keep restarting it every few seconds.
+            if kernel_percent && upower_percent; then
+                diff=$((K - U)); [ "$diff" -ge 0 ] || diff=$((-diff))
+                [ "$diff" -le 5 ] && echo "UPower now agrees: $U%." || { echo "UPower still says $U%. Waiting before trying again." >&2; sleep "$PAUSE"; }
+            fi
+        fi
+    else
+        bad=0
+    fi
+    sleep "$EVERY"
+done
